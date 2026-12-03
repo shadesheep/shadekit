@@ -41,6 +41,8 @@
 - [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/devtools/lgoakbbkpmkpcpmkkcmolgommccofkgn)
 - [Firefox Add-ons](https://addons.mozilla.org/zh-CN/firefox/addon/shadekit/)
 
+不想安装扩展？直接用网页版：**[ShadeKit Web](https://xiaoyule.com.cn/shadekit/)** — JSON 格式化、JSON / 文本对比、图片 Base64、代码美化、模拟数据打开即用，数据同样只在本地浏览器处理。
+
 也可从源码构建后手动加载（见下文「快速开始」）。
 
 ## 使用说明
@@ -151,6 +153,18 @@ npm run zip:firefox   # 打包 Firefox 版本（含 sources zip）
 ```
 
 > **维护者发布**：`make publish` 一键构建并提交 Chrome/Edge/Firefox 三商店，需 `.env` 中的商店发布凭证（字段说明见 `.env.example`，Chrome v2 / Edge 的变量命名差异见 `Makefile` 头部注释）。Chrome 使用 Web Store API v2 的服务账号认证。普通开发、构建和 CI 不读取发布凭证。
+
+### 5. 网页版
+
+网页版复用 `entrypoints/` 的工具页源码（`web/` 仅提供多页入口与 `chrome.storage` → `localStorage` shim），产物为静态文件，可直接部署到任意静态托管：
+
+```bash
+npm run web:dev        # 本地开发，http://localhost:5174
+npm run web:build      # 构建到 web/dist
+npm run web:preview    # 预览构建产物
+```
+
+类型检查使用独立配置：`npx vue-tsc -p web/tsconfig.json --noEmit`。线上地址：<https://xiaoyule.com.cn/shadekit/>。
 
 ## 技术栈
 

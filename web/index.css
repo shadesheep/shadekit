@@ -1,0 +1,9 @@
+body {
+  margin: 0;
+  background: #f8fafc;
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+[data-dt-dark] body {
+  background: #0f172a;
+}

@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 网页版 ShadeKit Web：复用扩展工具页源码提供 JSON 格式化、JSON / 文本对比、图片 Base64、代码美化、模拟数据，配置走 `localStorage`；构建产物 `web/dist`，线上地址 <https://xiaoyule.com.cn/shadekit/>。
+
 ## [1.4.1] - 2026-11-26
 
 ### 修复

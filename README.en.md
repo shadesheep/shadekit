@@ -41,6 +41,8 @@ A browser toolbox for development, testing, and delivery: **one-click switching 
 - [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/devtools/lgoakbbkpmkpcpmkkcmolgommccofkgn)
 - [Firefox Add-ons](https://addons.mozilla.org/zh-CN/firefox/addon/shadekit/)
 
+Prefer not to install an extension? Use the web version: **[ShadeKit Web](https://xiaoyule.com.cn/shadekit/)** — JSON formatting, JSON/text diff, image Base64, code beautification, and mock data, ready to use with no install; data is still processed only in your browser.
+
 You can also build from source and load the extension manually (see “Quick Start” below).
 
 ## Usage
@@ -151,6 +153,18 @@ npm run zip:firefox   # Package the Firefox build (includes a sources zip)
 ```
 
 > **Maintainer releases**: `make publish` builds and submits to the Chrome, Edge, and Firefox stores in one step. Store publishing credentials in `.env` are required (see `.env.example` for field descriptions and the comments at the top of `Makefile` for the variable naming differences between Chrome v2 and Edge). Chrome uses service account authentication with Web Store API v2. Normal development, builds, and CI do not read publishing credentials.
+
+### 5. Web Version
+
+The web version reuses the tool page sources in `entrypoints/` (`web/` only adds multi-page entries and a `chrome.storage` → `localStorage` shim). Its output is static and can be deployed to any static host:
+
+```bash
+npm run web:dev        # local development, http://localhost:5174
+npm run web:build      # build into web/dist
+npm run web:preview    # preview the build
+```
+
+Type checking uses a separate config: `npx vue-tsc -p web/tsconfig.json --noEmit`. Live site: <https://xiaoyule.com.cn/shadekit/>.
 
 ## Tech Stack
 

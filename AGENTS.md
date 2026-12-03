@@ -45,6 +45,12 @@ entrypoints/
     ├── main.ts
     ├── App.vue
     └── index.html
+
+web/                           # 网页版（复用 entrypoints/ 工具页源码，见 README「网页版」）
+├── vite.config.ts             # 多页入口 + @entrypoints/~shared 别名
+├── chrome-shim.ts             # chrome.storage.local → localStorage 等价实现
+├── index.html / index.ts      # 工具总览页（NavShell.vue）
+└── {tool-id}.html / .ts       # 各工具页入口
 ```
 
 ## 核心架构
@@ -88,6 +94,12 @@ npm run zip:edge      # 打包为 zip
 
 # 类型检查
 npm run check         # vue-tsc --noEmit
+
+# 网页版（静态产物 web/dist，复用 entrypoints/ 工具页）
+npm run web:dev       # 本地开发 http://localhost:5174
+npm run web:build     # 构建到 web/dist
+npm run web:preview   # 预览构建产物
+npx vue-tsc -p web/tsconfig.json --noEmit   # 网页版类型检查（web/ 不在根 tsconfig 范围内）
 ```
 
 ### 加载扩展
