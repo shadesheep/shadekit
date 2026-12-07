@@ -53,14 +53,15 @@ export function getCodemirrorTheme(): Extension[] {
       },
       '.cm-line': { padding: '0 2px' },
       '.cm-activeLine': {
-        backgroundColor: dark ? 'rgba(255,255,255,0.03)' : '#f0f3f6',
+        // 选区由 CodeMirror 绘制在文本下层，当前行底色需要透出选区。
+        backgroundColor: dark ? 'rgba(255,255,255,0.03)' : 'rgba(30,64,100,0.07)',
       },
       '.cm-cursor': { borderLeftColor: dark ? '#c9d1d9' : '#24292e' },
       '.cm-selectionBackground': {
-        backgroundColor: dark ? 'rgba(56,139,253,0.55)' : 'rgba(9,105,218,0.45)',
+        backgroundColor: dark ? 'rgba(56,139,253,0.32)' : 'rgba(59,130,246,0.24)',
       },
-      '&.cm-focused .cm-selectionBackground': {
-        backgroundColor: dark ? 'rgba(56,139,253,0.7)' : 'rgba(9,105,218,0.6)',
+      '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': {
+        backgroundColor: dark ? 'rgba(56,139,253,0.55)' : 'rgba(59,130,246,0.4)',
       },
       '.cm-selectionMatch': {
         backgroundColor: dark

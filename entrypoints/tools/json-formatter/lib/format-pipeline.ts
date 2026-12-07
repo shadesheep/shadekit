@@ -41,7 +41,7 @@ export type FormatPipelineOutcome =
       /** lint：预检失败；parse：主解析失败；format：转换/渲染阶段抛错 */
       stage: 'lint' | 'parse' | 'format';
       message: string;
-      /** stage=format 时的原始异常，供调用方做 parseJsonError 定位 */
+      /** 原始异常，供调用方定位错误 */
       cause?: unknown;
     };
 
@@ -60,6 +60,7 @@ export async function runFormatPipeline(
         ok: false,
         stage: 'lint',
         message: jsonError?.message ?? String(e),
+        cause: e,
       };
     }
   }

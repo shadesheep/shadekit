@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { selectAll } from '@codemirror/commands';
+import { isolateHistory, redo, redoDepth, selectAll, undo, undoDepth } from '@codemirror/commands';
 import { json } from '@codemirror/lang-json';
-import { keymap } from '@codemirror/view';
+import { ensureSyntaxTree, indentUnit, syntaxTree } from '@codemirror/language';
+import { openSearchPanel, search } from '@codemirror/search';
+import { EditorState } from '@codemirror/state';
+import { EditorView, keymap, placeholder } from '@codemirror/view';
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import ToastContainer from '../shared/ToastContainer.vue';
 import { copyToClipboard } from '../shared/clipboard';
@@ -42,6 +45,7 @@ import {
   pathToLanguage,
 } from '../tools/json-formatter/lib/json-path';
 import { runFormatPipeline } from '../tools/json-formatter/lib/format-pipeline';
+import { jsonWhitespaceChanges } from '../tools/json-formatter/lib/json-whitespace';
 import {
   parseWithBigInt,
   safeStringify,
@@ -57,11 +61,22 @@ interface FormatConfig {
   jsonLint: boolean;
 }
 
+interface EditorIssue {
+  message: string;
+  location: { line: number; column: number; offset: number } | null;
+}
+
 const editorRef = ref<HTMLDivElement>();
 const editorPanelRef = ref<InstanceType<typeof DtPanel>>();
 const outputRef = ref<HTMLDivElement>();
 let editor: CodeEditor | null = null;
 let detachFileDrop: (() => void) | null = null;
+let editorIndent = '  ';
+const hasEditorText = ref(false);
+const canUndo = ref(false);
+const canRedo = ref(false);
+const editorPosition = ref({ line: 1, column: 1 });
+const editorIssue = ref<EditorIssue | null>(null);
 
 // ─── Drag & Drop State ──────────────────────────────────
 const isDragging = ref(false);
@@ -103,29 +118,52 @@ const config = ref<FormatConfig>({
 // Store parsed data for node operations (delete, edit)
 let currentParsedData: unknown = null;
 let formatTimer: ReturnType<typeof setTimeout> | null = null;
+let formatRevision = 0;
 // 图片 URL 悬停预览的清理函数（bindOutputEvents 每次重挂前先解绑）
 let detachImagePreview: (() => void) | null = null;
 
 // 错误下划线 Decoration（shared/lib 扩展工厂，ADR-0004 D3）
 const errorMarker = createErrorDecoration();
 
-function validateJson(text: string): string | null {
-  try {
-    JSON.parse(text);
-    if (editor) errorMarker.clear(editor.view);
-    return null;
-  } catch (e) {
-    const jsonError = parseJsonError(e, text);
-    if (jsonError && editor) {
-      const pos = getPositionFromLineCol(text, jsonError.line, jsonError.column);
-      errorMarker.mark(
-        editor.view,
-        pos,
-        `第 ${jsonError.line} 行，第 ${jsonError.column} 列：${jsonError.message}`,
-      );
+function clearEditorIssue() {
+  if (!editorIssue.value) return;
+  editorIssue.value = null;
+  if (editor) errorMarker.clear(editor.view);
+}
+
+function reportEditorIssue(message: string, cause: unknown, text: string) {
+  clearEditorIssue();
+  editorIssue.value = { message, location: null };
+  if (!editor || !(cause instanceof SyntaxError)) return;
+
+  const { state } = editor.view;
+  const detail = parseJsonError(cause, text);
+  let offset: number;
+  if (detail && detail.line > 0 && detail.column > 0) {
+    offset = Math.min(text.length, getPositionFromLineCol(text, detail.line, detail.column));
+  } else {
+    // 某些浏览器只返回错误文本，从编辑器的 JSON 语法树补齐位置。
+    const cursor = (ensureSyntaxTree(state, state.doc.length, 20) ?? syntaxTree(state)).cursor();
+    while (!cursor.type.isError && cursor.next()) {
+      // 前进到首个语法错误节点。
     }
-    return jsonError?.message || String(e);
+    if (!cursor.type.isError) return;
+    offset = cursor.from;
   }
+
+  const line = state.doc.lineAt(offset);
+  editorIssue.value = { message, location: { line: line.number, column: offset - line.from + 1, offset } };
+  if (line.length > 0) errorMarker.mark(editor.view, offset, message);
+}
+
+function jumpToEditorIssue() {
+  const location = editorIssue.value?.location;
+  if (!editor || !location) return;
+  editor.view.dispatch({
+    selection: { anchor: location.offset },
+    effects: EditorView.scrollIntoView(location.offset, { y: 'center' }),
+  });
+  editor.focus();
 }
 
 function getInitialText(): string {
@@ -139,6 +177,8 @@ onMounted(async () => {
   if (savedConfig) {
     config.value = { ...config.value, ...savedConfig };
   }
+  const indentSize = Math.min(10, Math.max(1, Math.trunc(config.value.indent) || 2));
+  editorIndent = ' '.repeat(indentSize);
 
   if (editorRef.value) {
     editor = createCodeEditor({
@@ -146,6 +186,23 @@ onMounted(async () => {
       doc: getInitialText(),
       language: json(),
       extraExtensions: [
+        indentUnit.of(editorIndent),
+        placeholder('粘贴 JSON 或拖入 .json 文件'),
+        EditorView.contentAttributes.of({ 'aria-label': 'JSON 编辑器' }),
+        search({ top: true }),
+        EditorState.phrases.of({
+          Find: '查找',
+          Replace: '替换为',
+          next: '下一个',
+          previous: '上一个',
+          all: '全选匹配',
+          'match case': '区分大小写',
+          regexp: '正则',
+          'by word': '全词',
+          replace: '替换',
+          'replace all': '全部替换',
+          close: '关闭查找',
+        }),
         keymap.of([
           {
             key: 'Mod-a',
@@ -154,25 +211,36 @@ onMounted(async () => {
           },
         ]),
         errorMarker.extension,
+        EditorView.domEventHandlers({
+          // 文件交给面板的加载逻辑，文本仍由编辑器处理。
+          drop: (event) => Boolean(event.dataTransfer?.files.length),
+        }),
+        EditorView.updateListener.of(({ state, docChanged, selectionSet }) => {
+          if (docChanged || selectionSet) {
+            const cursor = state.selection.main.head;
+            const line = state.doc.lineAt(cursor);
+            editorPosition.value = { line: line.number, column: cursor - line.from + 1 };
+          }
+          if (docChanged) {
+            hasEditorText.value = state.doc.length > 0;
+            canUndo.value = undoDepth(state) > 0;
+            canRedo.value = redoDepth(state) > 0;
+            schedulePreview();
+          }
+        }),
       ],
       onModEnter: () => doFormat(),
-      onChange: () => {
-        validateJson(getRawText());
-        if (formatTimer) clearTimeout(formatTimer);
-        formatTimer = setTimeout(() => {
-          const raw = getRawText();
-          if (raw.trim()) {
-            doFormat();
-          }
-        }, 300);
-      },
     });
+    hasEditorText.value = editor.view.state.doc.length > 0;
+    if (hasEditorText.value && config.value.jsonLint) schedulePreview();
+    if (document.activeElement === document.body) editor.focus();
   }
 
   // 拖拽文件载入（目标为整个编辑器面板）
   const panelEl = editorPanelRef.value?.$el as HTMLElement | undefined;
   if (panelEl) {
     detachFileDrop = attachFileDrop(panelEl, {
+      filesOnlyHint: true,
       accept: (file) => {
         // 检查 MIME 类型：application/json 或 text/plain
         const isValidMime =
@@ -193,8 +261,8 @@ onMounted(async () => {
           showToast('文件内容不是有效的 JSON', 'error');
           return;
         }
-        editor?.setText(text);
-        setTimeout(doFormat, 100);
+        setRawText(text);
+        editor?.focus();
         showToast(`已加载 ${file.name}`, 'success');
       },
       onError: (message) => showToast(message, 'error'),
@@ -206,7 +274,9 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  formatRevision += 1;
   editor?.destroy();
+  editor = null;
   detachFileDrop?.();
   detachFileDrop = null;
   if (formatTimer) clearTimeout(formatTimer);
@@ -219,13 +289,79 @@ function getRawText(): string {
 }
 
 function setRawText(text: string) {
-  editor?.setText(text);
+  if (!editor || text === editor.getText()) return;
+  editor.view.dispatch({
+    changes: { from: 0, to: editor.view.state.doc.length, insert: text },
+    annotations: isolateHistory.of('full'),
+  });
 }
 
-async function doFormat() {
+function formatEditorText() {
+  if (!editor) return;
+  const raw = getRawText();
+  if (!raw.trim()) return;
+
+  try {
+    JSON.parse(raw);
+  } catch (cause) {
+    reportEditorIssue(cause instanceof Error ? cause.message : String(cause), cause, raw);
+    jumpToEditorIssue();
+    return;
+  }
+
+  const changes = jsonWhitespaceChanges(raw, editorIndent);
+  if (changes.length) {
+    editor.view.dispatch({ changes, annotations: isolateHistory.of('full'), scrollIntoView: true });
+  }
+  editor.focus();
+}
+
+function findInEditor() {
+  if (editor) openSearchPanel(editor.view);
+}
+
+function runHistoryCommand(command: typeof undo) {
+  if (editor && command(editor.view)) editor.focus();
+}
+
+function clearEditor() {
+  setRawText('');
+  void doFormat(false);
+  editor?.focus();
+}
+
+function schedulePreview() {
+  formatRevision += 1;
+  clearEditorIssue();
+  if (formatTimer) clearTimeout(formatTimer);
+  formatTimer = setTimeout(() => {
+    formatTimer = null;
+    void doFormat(false);
+  }, 300);
+}
+
+function clearOutput() {
+  currentParsedData = null;
+  rawOutput.value = '';
+  outputHtml.value = '';
+  isFormatted.value = false;
+  showRaw.value = false;
+  selectedPath.value = '';
+  selectedNodeValue.value = null;
+  closeSearch();
+}
+
+async function doFormat(interactive = true) {
+  if (formatTimer) {
+    clearTimeout(formatTimer);
+    formatTimer = null;
+  }
+  const revision = ++formatRevision;
   const raw = getRawText();
   if (!raw.trim()) {
-    showToast('请输入 JSON 内容', 'error');
+    clearEditorIssue();
+    clearOutput();
+    if (interactive) showToast('请输入 JSON 内容', 'error');
     return;
   }
 
@@ -239,35 +375,25 @@ async function doFormat() {
       sortMode: sortMode.value,
       jsonLint: config.value.jsonLint,
     },
-    (progress) => {
-      if (progress.percent === 100) {
-        showToast('格式化完成', 'success');
-      }
-    },
   );
+  if (revision !== formatRevision) return;
 
   if (!result.ok) {
-    if (result.stage === 'lint') {
-      showToast(`JSON 校验失败: ${result.message}`, 'error');
-    } else if (result.stage === 'parse') {
-      showToast(`JSON 解析错误: ${result.message}`, 'error');
-    } else {
-      const jsonError = parseJsonError(result.cause, raw);
-      const errorMsg = jsonError
-        ? `格式化失败 (第 ${jsonError.line} 行，第 ${jsonError.column} 列): ${jsonError.message}\n上下文: ${jsonError.context}`
-        : `格式化失败: ${result.message}`;
-      showToast(errorMsg, 'error');
-      outputHtml.value = '';
-      isFormatted.value = false;
-    }
+    const label = { lint: 'JSON 校验失败', parse: 'JSON 解析错误', format: '格式化失败' }[result.stage];
+    reportEditorIssue(result.message, result.cause, raw);
+    if (interactive) showToast(`${label}：${result.message}`, 'error');
     return;
   }
 
+  clearEditorIssue();
   currentParsedData = result.parsed;
   rawOutput.value = result.formatted;
   outputHtml.value = result.html;
   isFormatted.value = true;
-  showRaw.value = false;
+  if (interactive) {
+    showRaw.value = false;
+    showToast('格式化完成', 'success');
+  }
   jsonPathResults.value = [];
   jsonPathError.value = '';
   selectedPath.value = '';
@@ -334,6 +460,7 @@ function doUrlDecode() {
 
 function toggleRawView() {
   showRaw.value = !showRaw.value;
+  if (!showRaw.value) nextTick(bindOutputEvents);
 }
 
 // ─── Search in Output ──────────────────────────────────
@@ -558,9 +685,9 @@ async function copyDisplayPath() {
 
 // ─── JSONPath Modal ─────────────────────────────────────────
 
-function openJsonPathModal() {
+async function openJsonPathModal() {
   if (!isFormatted.value) {
-    doFormat();
+    await doFormat();
     if (!isFormatted.value) return;
   }
   showJsonPathModal.value = true;
@@ -697,8 +824,7 @@ function loadExample() {
     },
   };
   setRawText(JSON.stringify(example, null, config.value.indent));
-  // 不再单独提示「已加载示例数据」：updateListener 会防抖触发 doFormat，
-  // 由「格式化完成」作为唯一结果提示，避免一次点击弹出多条 Toast
+  editor?.focus();
 }
 </script>
 
@@ -711,7 +837,7 @@ function loadExample() {
         <span>JSON 格式化</span>
       </div>
       <div class="toolbar-actions">
-        <DtButton variant="primary" :title="`格式化 (${modEnterHint})`" @click="doFormat">
+        <DtButton variant="primary" :title="`格式化 (${modEnterHint})`" @click="doFormat()">
           格式化 <kbd class="ml-1.5 px-1 py-0.5 text-[11px] rounded bg-white/20 border border-solid border-white/35 text-white [font-family:inherit] [vertical-align:1px]">{{ modEnterHint }}</kbd>
         </DtButton>
         <DtButton variant="secondary" @click="doCompress">压缩</DtButton>
@@ -740,17 +866,42 @@ function loadExample() {
     </div>
 
     <!-- 编辑区与输出区 -->
-    <div :class="['content-area', layoutMode === 'up-down' ? 'layout-up-down' : 'layout-left-right']">
-      <DtPanel ref="editorPanelRef" class="editor-panel"
-        title="编辑器"
-      >
+    <div class="content-area" :class="`layout-${layoutMode}`">
+      <DtPanel ref="editorPanelRef" class="editor-panel" title="编辑器">
+        <template #actions>
+          <DtButton size="sm" variant="ghost" :disabled="!hasEditorText" title="整理左侧 JSON 的缩进" @click="formatEditorText">整理缩进</DtButton>
+          <DtButton size="sm" variant="ghost" @click="findInEditor">查找替换</DtButton>
+          <DtButton size="sm" variant="ghost" icon :disabled="!canUndo" title="撤销" aria-label="撤销" @click="runHistoryCommand(undo)">
+            <div class="i-lucide-undo-2 w-3.5 h-3.5" />
+          </DtButton>
+          <DtButton size="sm" variant="ghost" icon :disabled="!canRedo" title="重做" aria-label="重做" @click="runHistoryCommand(redo)">
+            <div class="i-lucide-redo-2 w-3.5 h-3.5" />
+          </DtButton>
+          <DtButton size="sm" variant="ghost" icon :disabled="!hasEditorText" title="清空编辑器" aria-label="清空编辑器" @click="clearEditor">
+            <div class="i-lucide-trash-2 w-3.5 h-3.5" />
+          </DtButton>
+        </template>
         <div v-if="isDragging" class="drop-overlay">
           <div class="i-lucide-upload w-5 h-5 mb-1" />
           释放以加载文件
         </div>
         <div ref="editorRef" class="code-editor"></div>
+        <div class="editor-status">
+          <div class="editor-error" role="status">
+            <template v-if="editorIssue">
+              <button v-if="editorIssue.location" type="button" class="editor-error-location" @click="jumpToEditorIssue">
+                定位到第 {{ editorIssue.location.line }} 行第 {{ editorIssue.location.column }} 列
+              </button>
+              <span class="editor-error-message" :title="editorIssue.message">{{ editorIssue.message }}</span>
+            </template>
+          </div>
+          <span class="editor-position">第 {{ editorPosition.line }} 行，第 {{ editorPosition.column }} 列</span>
+        </div>
       </DtPanel>
       <DtPanel class="output-panel" title="输出">
+        <template #header-extra>
+          <span v-if="editorIssue && isFormatted" class="output-status">上次有效结果</span>
+        </template>
         <template #actions>
           <template v-if="isFormatted">
             <DtButton size="sm" title="搜索" @click="toggleSearch">
@@ -793,8 +944,7 @@ function loadExample() {
         ></div>
         <DtEmptyState v-else>
           <template #icon><div class="i-lucide-braces w-8 h-8" /></template>
-          点击"格式化"查看结果
-          <template #hint>粘贴 JSON 或拖入 .json 文件，{{ modEnterHint }} 格式化</template>
+          输入 JSON 后自动显示格式化结果
         </DtEmptyState>
       </DtPanel>
     </div>
@@ -846,7 +996,205 @@ function loadExample() {
 <style scoped>
 /* 排序切换已由 DtSegmented 统一承担 */
 
-/* 内容区域 */
+.content-area :deep(.dt-panel-title) {
+  white-space: nowrap;
+}
+
+.content-area :deep(.dt-panel-actions) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.code-editor {
+  overflow: hidden;
+  --match-background: rgb(245 158 11 / 20%);
+  --match-outline: #b45309;
+}
+
+[data-dt-dark] .code-editor {
+  --match-background: rgb(251 191 36 / 25%);
+  --match-outline: #fbbf24;
+}
+
+.code-editor :deep(.cm-editor) {
+  height: 100%;
+}
+
+.code-editor :deep(.cm-panel.cm-search) {
+  display: grid;
+  grid-template-columns: repeat(3, max-content) minmax(0, 1fr) repeat(3, minmax(24px, max-content));
+  grid-template-areas:
+    'find find find find next prev close'
+    'replace replace replace replace apply apply-all apply-all'
+    'case regexp word . select select select';
+  align-items: center;
+  gap: 4px 6px;
+  padding: 8px 10px 6px;
+  background: var(--bg-secondary, #f1f5f9);
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.code-editor :deep(.cm-panel.cm-search > *) {
+  margin: 0;
+}
+
+.code-editor :deep(.cm-search > br) {
+  display: none;
+}
+
+.code-editor :deep(.cm-search :is(.cm-textfield, .cm-button)) {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 6px;
+  background: var(--dt-dark-base, #fff);
+  color: var(--text-primary, #0f172a);
+  font: inherit;
+}
+
+.code-editor :deep(.cm-search .cm-textfield) {
+  width: 100%;
+}
+
+.code-editor :deep(.cm-search .cm-button) {
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.code-editor :deep(.cm-search :is(.cm-button, [name='close']):hover) {
+  background: var(--bg-hover, #f8fafc);
+}
+
+.code-editor :deep(.cm-search [name='search']) { grid-area: find; }
+.code-editor :deep(.cm-search input[name='replace']) { grid-area: replace; }
+.code-editor :deep(.cm-search button[name='replace']) { grid-area: apply; }
+.code-editor :deep(.cm-search [name='replaceAll']) { grid-area: apply-all; }
+.code-editor :deep(.cm-search [name='next']) { grid-area: next; }
+.code-editor :deep(.cm-search [name='prev']) { grid-area: prev; }
+.code-editor :deep(.cm-search label:has([name='case'])) { grid-area: case; }
+.code-editor :deep(.cm-search label:has([name='re'])) { grid-area: regexp; }
+.code-editor :deep(.cm-search label:has([name='word'])) { grid-area: word; }
+
+.code-editor :deep(.cm-search :is([name='next'], [name='prev'])) {
+  padding-inline: 4px;
+  font-size: 0;
+}
+
+.code-editor :deep(.cm-search :is([name='next'], [name='prev'])::before) {
+  font-size: 14px;
+}
+
+.code-editor :deep(.cm-search [name='next']::before) { content: '↓' / ''; }
+.code-editor :deep(.cm-search [name='prev']::before) { content: '↑' / ''; }
+
+.code-editor :deep(.cm-panel.cm-search [name='close']) {
+  grid-area: close;
+  position: static;
+  align-self: stretch;
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.code-editor :deep(.cm-panel.cm-search label) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary, #64748b);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.code-editor :deep(.cm-panel.cm-search input[type='checkbox']) {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  accent-color: var(--dt-dark-accent, #6366f1);
+}
+
+.code-editor :deep(.cm-search [name='select']) {
+  grid-area: select;
+  justify-self: end;
+  min-height: 22px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary, #64748b);
+  font-size: 11px;
+}
+
+.code-editor :deep(.cm-content .cm-searchMatch) {
+  background-color: var(--match-background);
+}
+
+.code-editor :deep(.cm-content .cm-searchMatch-selected) {
+  outline: 1px solid var(--match-outline);
+  outline-offset: -1px;
+}
+
+.code-editor :deep(.cm-focused .cm-content .cm-searchMatch-selected) {
+  background-color: transparent;
+}
+
+.editor-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 5px 12px;
+  border-top: 1px solid var(--border, #e2e8f0);
+  color: var(--text-secondary, #64748b);
+  font-size: 11px;
+}
+
+.editor-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  color: #dc2626;
+}
+
+[data-dt-dark] .editor-error {
+  color: #f87171;
+}
+
+.editor-error-location {
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.editor-error-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-position,
+.output-status {
+  white-space: nowrap;
+}
+
+.output-status {
+  font-size: 11px;
+  font-weight: normal;
+}
+
 .output-content {
   flex: 1;
   overflow: auto;
