@@ -152,7 +152,7 @@ npm run zip:edge       # 打包为 zip
 npm run zip:firefox   # 打包 Firefox 版本（含 sources zip）
 ```
 
-> **维护者发布**：`make publish` 一键构建并提交 Chrome/Edge/Firefox 三商店，需 `.env` 中的商店发布凭证（字段说明见 `.env.example`，Chrome v2 / Edge 的变量命名差异见 `Makefile` 头部注释）。Chrome 使用 Web Store API v2 的服务账号认证。普通开发、构建和 CI 不读取发布凭证。
+> **维护者发布**：`make publish` 一键构建并提交 Chrome/Edge/Firefox 三商店，需 `.env` 中的商店发布凭证（字段说明见 `.env.example`，Chrome v2 / Edge 的变量命名差异见 `Makefile` 头部注释）。Chrome 使用 Web Store API v2 的服务账号认证；Firefox 走 `scripts/firefox-amo.mjs` 自管 AMO v5（`publish-browser-extension` 把 JWT 时效写死为 30 秒，带源码包的提交必然 401 过期）。普通开发、构建和 CI 不读取发布凭证。
 
 ### 5. 网页版
 

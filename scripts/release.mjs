@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import net from "node:net";
 import { loadEnvFile, resolveChromeOAuth, resolveChromeServiceAccount } from "./release-credentials.mjs";
 import { publishChrome } from "./chrome-v2.mjs";
+import { publishFirefox } from "./firefox-amo.mjs";
 import { enableProxy } from "./net.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -152,6 +153,8 @@ try {
 
 // ── 6. 提交发布 ──────────────────────────────────────────
 // Chrome: OAuth 通道自管 v2 接口；服务账号通道交给 wxt submit。
+// Firefox: 自管 AMO v5（wxt 用的 publish-browser-extension 把 JWT 时效写死为 30s，
+//          带源码包提交必然超时）。
 if (chromeEnabled && chromeAuth.mode === "oauth") {
   try {
     await publishChrome({
@@ -171,12 +174,31 @@ if (chromeEnabled && chromeAuth.mode === "oauth") {
   }
 }
 
+if (firefoxEnabled) {
+  try {
+    await publishFirefox({
+      credentials: { issuer: env.FIREFOX_JWT_ISSUER, secret: env.FIREFOX_JWT_SECRET },
+      extensionId: env.FIREFOX_EXTENSION_ID,
+      channel: submitEnv.FIREFOX_CHANNEL,
+      zipPath: firefoxZip,
+      sourcesZipPath: firefoxSourcesZip,
+      dryRun: DRY_RUN,
+      log: info,
+    });
+  } catch (err) {
+    fail(err.message);
+  }
+  if (DRY_RUN && FIREFOX_ONLY) {
+    info("✅ 干跑通过，凭证与配置有效");
+    process.exit(0);
+  }
+}
+
 const submitArgs = ["wxt", "submit"];
 if (DRY_RUN) submitArgs.push("--dry-run");
-// OAuth 通道已自行处理 Chrome，这里只保留其他商店
+// OAuth 通道已自行处理 Chrome，Firefox 通道自管 AMO，这里只保留其余商店
 if (chromeEnabled && chromeAuth.mode !== "oauth") submitArgs.push("--chrome-zip", chromeZip);
 if (edgeEnabled) submitArgs.push("--edge-zip", edgeZip);
-if (firefoxEnabled) submitArgs.push("--firefox-zip", firefoxZip, "--firefox-sources-zip", firefoxSourcesZip);
 
 if (submitArgs.length > 2) {
   info(`🚀 ${DRY_RUN ? "干跑验证" : "提交发布"}: npx ${submitArgs.join(" ")}`);
