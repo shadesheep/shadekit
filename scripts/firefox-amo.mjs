@@ -75,11 +75,20 @@ function zipForm(fields) {
 async function waitForValidation(credentials, uuid, log) {
   const startedAt = Date.now();
   const timeoutMs = 10 * 60 * 1000;
+  let failedPolls = 0;
   for (;;) {
-    const upload = await amoFetch(credentials, `/addons/upload/${uuid}`);
-    if (upload.processed) return upload;
-    if (Date.now() - startedAt > timeoutMs) throw new Error(`AMO 校验超时（uuid=${uuid}）`);
-    log(`⏳ AMO 校验中… ${summarizeValidation(upload.validation)}`);
+    try {
+      const upload = await amoFetch(credentials, `/addons/upload/${uuid}`);
+      if (upload.processed) return upload;
+      if (Date.now() - startedAt > timeoutMs) throw new Error(`AMO 校验超时（uuid=${uuid}）`);
+      log(`⏳ AMO 校验中… ${summarizeValidation(upload.validation)}`);
+      failedPolls = 0;
+    } catch (err) {
+      // 轮询是只读 GET：网络抖动或 AMO 5xx 不应中断已上传的校验，继续轮询到超时
+      if (Date.now() - startedAt > timeoutMs) throw err;
+      failedPolls += 1;
+      log(`⚠️  轮询校验失败（第 ${failedPolls} 次），5s 后重试: ${err.message}`);
+    }
     await sleep(5000);
   }
 }
