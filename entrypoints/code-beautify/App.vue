@@ -39,6 +39,8 @@ const detectedTypeLabel = computed(() =>
 );
 const outputHtml = ref('');
 const rawOutput = ref('');
+const previewTruncated = ref(false);
+const previewShownChars = ref(0);
 const isDragging = ref(false);
 const modEnterHint = getModEnterHint();
 
@@ -142,6 +144,8 @@ function getRawText(): string {
 function clearOutput() {
   outputHtml.value = '';
   rawOutput.value = '';
+  previewTruncated.value = false;
+  previewShownChars.value = 0;
   detectedType.value = null;
 }
 
@@ -157,13 +161,23 @@ function doFormat() {
       indentSize: indentSize.value,
     });
     rawOutput.value = result.result;
-    outputHtml.value = formatWithHighlight(
+    const highlighted = formatWithHighlight(
       result.result,
       result.detectedType,
       showLineNumbers.value,
     );
+    outputHtml.value = highlighted.html;
+    previewTruncated.value = highlighted.truncated;
+    previewShownChars.value = highlighted.shownChars;
     detectedType.value = result.detectedType;
-    showToast(`格式化完成（${getTypeDisplayName(result.detectedType)}）`, 'success');
+    if (highlighted.truncated) {
+      showToast(
+        `格式化完成（${getTypeDisplayName(result.detectedType)}），结果过大仅预览前 ${Math.round(highlighted.shownChars / 10000)} 万字符，可复制或下载完整结果`,
+        'info',
+      );
+    } else {
+      showToast(`格式化完成（${getTypeDisplayName(result.detectedType)}）`, 'success');
+    }
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
     showToast(msg, 'error');
@@ -269,12 +283,16 @@ function onTypeChange() {
             <div class="i-lucide-download w-3 h-3" />
           </DtButton>
         </template>
-        <div
-          ref="outputRef"
-          class="output-content"
-          v-if="outputHtml"
-          v-html="outputHtml"
-        ></div>
+        <template v-if="outputHtml">
+          <div
+            ref="outputRef"
+            class="output-content"
+            v-html="outputHtml"
+          ></div>
+          <div v-if="previewTruncated" class="preview-notice">
+            结果过大，仅预览前 {{ Math.round(previewShownChars / 10000) }} 万字符；完整结果可「复制结果」或「下载」获取
+          </div>
+        </template>
         <DtEmptyState v-else>
           <template #icon><div class="i-lucide-code-2 w-8 h-8" /></template>
           粘贴代码后自动格式化
@@ -307,6 +325,22 @@ function onTypeChange() {
   overflow: auto;
   padding: 0;
   margin: 0;
+}
+
+/* 预览截断提示 — 固定在输出面板底部，不参与滚动 */
+.preview-notice {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: #b45309;
+  background: #fffbeb;
+  border-top: 1px solid #fde68a;
+}
+
+[data-dt-dark] .preview-notice {
+  color: #fbbf24;
+  background: #2d2410;
+  border-top-color: #4a3a10;
 }
 
 /* 代码输出容器 — 字体度量单一来源，gutter 与代码行继承同一 font-size/line-height，

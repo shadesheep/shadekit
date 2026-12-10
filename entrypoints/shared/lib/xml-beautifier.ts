@@ -2,7 +2,7 @@
  * XML 代码格式化（移植自 vkbeautify.xml）
  */
 
-function createShift(step: number | string): string[] {
+function createShift(step: number | string): (depth: number) => string {
   let space: string;
 
   if (isNaN(parseInt(step as string, 10))) {
@@ -12,11 +12,12 @@ function createShift(step: number | string): string[] {
     space = n >= 1 && n <= 12 ? ' '.repeat(n) : '    ';
   }
 
-  const shift: string[] = ['\n'];
-  for (let i = 0; i < 100; i++) {
-    shift.push(shift[i] + space);
-  }
-  return shift;
+  // 按需生成而非预建固定长度表：深层嵌套（>100 层）曾取到 undefined 并写进输出
+  const cache: string[] = [''];
+  return (depth: number) => {
+    while (cache.length <= depth) cache.push(cache[cache.length - 1] + space);
+    return `\n${cache[depth]}`;
+  };
 }
 
 /**
@@ -42,7 +43,7 @@ export function beautifyXml(text: string, step: number | string = 4): string {
   for (let ix = 0; ix < len; ix++) {
     // start comment or <![CDATA[...]]> or <!DOCTYPE
     if (ar[ix].search(/<!/) > -1) {
-      str += shift[deep] + ar[ix];
+      str += shift(deep) + ar[ix];
       inComment = true;
       if (
         ar[ix].search(/-->/) > -1 ||
@@ -71,24 +72,24 @@ export function beautifyXml(text: string, step: number | string = 4): string {
       ar[ix].search(/\/>/) === -1
     ) {
       // <elm>
-      str = !inComment ? (str += shift[deep++] + ar[ix]) : (str += ar[ix]);
+      str = !inComment ? (str += shift(deep++) + ar[ix]) : (str += ar[ix]);
     } else if (ar[ix].search(/<\w/) > -1 && ar[ix].search(/<\//) > -1) {
       // <elm>...</elm>
-      str = !inComment ? (str += shift[deep] + ar[ix]) : (str += ar[ix]);
+      str = !inComment ? (str += shift(deep) + ar[ix]) : (str += ar[ix]);
     } else if (ar[ix].search(/<\//) > -1) {
       // </elm>
       str = !inComment
-        ? (str += shift[deep > 0 ? --deep : deep] + ar[ix])
+        ? (str += shift(deep > 0 ? --deep : deep) + ar[ix])
         : (str += ar[ix]);
     } else if (ar[ix].search(/\/>/) > -1) {
       // <elm/>
-      str = !inComment ? (str += shift[deep] + ar[ix]) : (str += ar[ix]);
+      str = !inComment ? (str += shift(deep) + ar[ix]) : (str += ar[ix]);
     } else if (ar[ix].search(/<\?/) > -1) {
       // <? xml ... ?>
-      str += shift[deep] + ar[ix];
+      str += shift(deep) + ar[ix];
     } else if (ar[ix].search(/xmlns:/) > -1 || ar[ix].search(/xmlns=/) > -1) {
       // xmlns
-      str += shift[deep] + ar[ix];
+      str += shift(deep) + ar[ix];
     } else {
       str += ar[ix];
     }

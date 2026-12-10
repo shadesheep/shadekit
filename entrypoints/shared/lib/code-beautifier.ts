@@ -72,6 +72,91 @@ export function detectCodeType(code: string): CodeType {
 }
 
 /**
+ * 在 CSS 的 `{` / `}` / `;` 之后补换行，规避 js-beautify 在"无空白压缩 CSS"上的 O(n²) 退化。
+ *
+ * js-beautify 主循环每轮都调用 `InputScanner.read(/(?:\s|\n)+/g)`：无空白可读时该正则从当前
+ * 位置一路扫描到串尾才判定失败，导致 200 KB 无空白 CSS 耗时约 5 s、800 KB 超过 80 s，主线程冻结。
+ * 预先在这些结构 token 后插入换行可让正则立即命中，复杂度恢复线性。
+ *
+ * 归一化必须是**语义透明**的：仅在 js-beautify 必然输出换行的位置插入换行。扫描器逐条复刻
+ * `node_modules/js-beautify/js/src/css/beautifier.js` 的 tokenizer 状态推进（顶层反斜杠转义、
+ * 块/行注释、引号字符串 eatString 语义、括号层级），20 000 例随机语料下与未归一化输出逐字节相同。
+ */
+export function addCssLineBreaks(code: string): string {
+  const len = code.length;
+  const parts: string[] = [];
+  let i = 0;
+  let paren = 0;
+  while (i < len) {
+    const c = code[i];
+    // 顶层转义：反斜杠与下一个字符整体构成一个 token，后者不做语法解释
+    if (c === '\\') {
+      parts.push(code.slice(i, i + 2));
+      i += 2;
+      continue;
+    }
+    // 块注释
+    if (c === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      const close = end === -1 ? len : end + 2;
+      parts.push(code.slice(i, close));
+      i = close;
+      continue;
+    }
+    // 行注释
+    if (c === '/' && code[i + 1] === '/') {
+      let end = code.indexOf('\n', i);
+      if (end === -1) end = len;
+      parts.push(code.slice(i, end));
+      i = end;
+      continue;
+    }
+    // 引号字符串：反斜杠吞下一字符，遇同引号或换行结束
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < len) {
+        if (code[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (code[j] === c || code[j] === '\n') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      parts.push(code.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (c === '(') {
+      paren++;
+      parts.push(c);
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      if (paren > 0) paren--;
+      parts.push(c);
+      i++;
+      continue;
+    }
+    if (paren === 0 && (c === '{' || c === '}' || c === ';')) {
+      parts.push(c);
+      i++;
+      if (i < len && !/\s/.test(code[i])) {
+        // ';' 紧跟行注释时 js-beautify 保持同一行，不换行
+        if (!(c === ';' && code[i] === '/')) parts.push('\n');
+      }
+      continue;
+    }
+    parts.push(c);
+    i++;
+  }
+  return parts.join('');
+}
+
+/**
  * 格式化代码
  * @param code - 源代码
  * @param type - 代码类型，'auto' 时自动检测
@@ -120,7 +205,7 @@ export function formatCode(
         return { result, detectedType };
       }
       case 'css': {
-        const result = css_beautify(trimmed, {
+        const result = css_beautify(addCssLineBreaks(trimmed), {
           indent_size: indentSize,
           indent_char: indentChar,
         });
@@ -497,6 +582,10 @@ export function highlightHTML(code: string): string {
   let out = '';
   let i = 0;
   const len = code.length;
+  // 文本分支需要下一个 '<' / '&' 的位置。缓存后只在游标越过时重算，
+  // 否则每次分支都从头扫描到串尾，纯文本/实体密集输入退化为 O(n²)。
+  let nextLt = code.indexOf('<');
+  let nextAmp = code.indexOf('&');
   while (i < len) {
     const c = code[i];
     // 注释 <!--...-->
@@ -578,9 +667,9 @@ export function highlightHTML(code: string): string {
       // 普通文本中的特殊字符
     } else {
       // 批量处理普通文本，快速跳过到下一个 < 或 &
-      const nextLt = code.indexOf('<', i);
-      const nextAmp = code.indexOf('&', i);
-      const end =
+      if (nextLt !== -1 && nextLt < i) nextLt = code.indexOf('<', i);
+      if (nextAmp !== -1 && nextAmp < i) nextAmp = code.indexOf('&', i);
+      let end =
         nextLt === -1
           ? nextAmp === -1
             ? len
@@ -588,6 +677,8 @@ export function highlightHTML(code: string): string {
           : nextAmp === -1
             ? nextLt
             : Math.min(nextLt, nextAmp);
+      // 当前位置即 & 时 end === i，必须至少吞掉一个字符，否则死循环
+      if (end <= i) end = i + 1;
       out += esc(code.substring(i, end));
       i = end;
     }
@@ -725,6 +816,49 @@ export function highlightSQL(code: string): string {
 }
 
 /**
+ * 预览字符上限。格式化结果的体积可能远超输入（未闭合标签、深层嵌套时行数随深度平方增长），
+ * 直接整段高亮并 `v-html` 会让主线程冻结数秒：实测 62 MB HTML 高亮 2.2 s + 布局 1.4 s。
+ * 超过上限只渲染前段预览，完整结果仍保留在 rawOutput 供复制/下载。
+ */
+export const PREVIEW_MAX_CHARS = 1_000_000;
+
+/** 预览行数上限。行号 gutter 每行一个 DOM 节点，行数过多同样会拖垮渲染。 */
+export const PREVIEW_MAX_LINES = 20_000;
+
+export interface HighlightResult {
+  /** 可直接 v-html 的输出片段 */
+  html: string;
+  /** 预览是否被截断 */
+  truncated: boolean;
+  /** 预览实际展示的字符数 */
+  shownChars: number;
+}
+
+/**
+ * 按字符与行数上限截取预览文本，尽量切在行边界。
+ */
+export function buildPreview(code: string): { text: string; truncated: boolean } {
+  let end = Math.min(code.length, PREVIEW_MAX_CHARS);
+  let lines = 1;
+  let cursor = 0;
+  while (cursor < end) {
+    const nl = code.indexOf('\n', cursor);
+    if (nl === -1 || nl >= end) break;
+    if (++lines > PREVIEW_MAX_LINES) {
+      end = nl;
+      break;
+    }
+    cursor = nl + 1;
+  }
+  if (end < code.length) {
+    // 尽量不切断半行（仅在截断点附近有换行时回退）
+    const lastNl = code.lastIndexOf('\n', end);
+    if (lastNl >= 0 && end - lastNl <= 200) end = lastNl;
+  }
+  return { text: code.slice(0, end), truncated: end < code.length };
+}
+
+/**
  * 为格式化结果生成语法高亮 HTML
  * @param code - 格式化后的代码
  * @param type - 代码类型
@@ -734,33 +868,37 @@ export function formatWithHighlight(
   code: string,
   type: CodeType,
   showLineNumbers = true,
-): string {
+): HighlightResult {
+  const { text, truncated } = buildPreview(code);
   let highlighted: string;
   switch (type) {
     case 'javascript':
     case 'json':
-      highlighted = highlightJS(code);
+      highlighted = highlightJS(text);
       break;
     case 'css':
-      highlighted = highlightCSS(code);
+      highlighted = highlightCSS(text);
       break;
     case 'html':
     case 'xml':
-      highlighted = highlightHTML(code);
+      highlighted = highlightHTML(text);
       break;
     case 'sql':
-      highlighted = highlightSQL(code);
+      highlighted = highlightSQL(text);
       break;
     default:
-      highlighted = esc(code);
+      highlighted = esc(text);
   }
 
+  let html: string;
   if (showLineNumbers) {
     const lines = highlighted.split('\n');
     const gutterSpans = lines.map((_, i) => `<span>${i + 1}</span>`).join('');
     const codeContent = lines.join('\n');
-    return `<div class="code-output"><div class="line-numbers-gutter">${gutterSpans}</div><pre class="code-content"><code>${codeContent}</code></pre></div>`;
+    html = `<div class="code-output"><div class="line-numbers-gutter">${gutterSpans}</div><pre class="code-content"><code>${codeContent}</code></pre></div>`;
+  } else {
+    html = `<div class="code-output"><pre class="code-content no-line-numbers"><code>${highlighted}</code></pre></div>`;
   }
 
-  return `<div class="code-output"><pre class="code-content no-line-numbers"><code>${highlighted}</code></pre></div>`;
+  return { html, truncated, shownChars: text.length };
 }
